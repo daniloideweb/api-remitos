@@ -340,14 +340,14 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
         else "Para 'cod_loc' en páginas adicionales, extrae el código correspondiente del destino si esta hoja contiene el remito principal, o coloca null si ya fue cubierto."
     )
 
-    prompt_instrucciones = f"""
+    plantilla_prompt = """
     Sos un experto liquidador y auditor documental de Transporte Raosa S.R.L.
-    {contexto_hoja}
+    __CONTEXTO_HOJA__
 
     INSTRUCCIÓN DE LECTURA Y ORIENTACIÓN:
     La imagen puede estar invertida o rotada. Determina la orientación correcta antes de extraer los datos.
 
-    {bloque_localidades}
+    __BLOQUE_LOCALIDADES__
 
     REGLAS DE EXTRACCIÓN Y FORMATO:
     - CASO ESPECIAL REDESPACHO EXPRESO TARAGÜI S.R.L. (MUY IMPORTANTE):
@@ -398,8 +398,374 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
     - EXCLUYE COMPLETAMENTE: fecha del comprobante, códigos postales, datos de carga, observaciones y total general con impuestos de las facturas.
 
     Estructura JSON ESTRICTA Y FIJA (Mantener siempre todas las claves devolviendo null si están vacías):
-    {{
+    {
       "ignorar_hoja_taragui": bool,
       "es_guia_taragui_completa": bool,
       "valor_declarado_respaldo": float o null,
-      "rem
+      "rem": {
+        "rs": str o null,
+        "cuit": str o null,
+        "dom": str o null,
+        "cod_loc": str o null,
+        "tel": {
+          "prefijo": str o null,
+          "numero": str o null
+        },
+        "email": str o null
+      },
+      "dest": {
+        "rs": str o null,
+        "cuit": str o null,
+        "dom": str o null,
+        "cod_loc": str o null,
+        "tel": {
+          "prefijo": str o null,
+          "numero": str o null
+        },
+        "email": str o null
+      },
+      "comprobantes_detectados": [
+        {
+          "tipo": str,
+          "nro": str o null,
+          "valor": float o null
+        }
+      ],
+      "flete": {
+        "cond_pago": str,
+        "cr": bool,
+        "monto_cr": float o null
+      }
+    }
+
+    Responde ÚNICAMENTE el JSON crudo respetando exactamente esta estructura completa, sin bloques markdown ni texto adicional.
+    """
+
+    prompt_instrucciones = (
+        plantilla_prompt
+        .replace("__CONTEXTO_HOJA__", contexto_hoja)
+        .replace("__BLOQUE_LOCALIDADES__", bloque_localidades)
+    )
+
+    part_archivo = types.Part.from_bytes(data=part_bytes, mime_type=part_mime)
+    part_texto = types.Part.from_text(text=prompt_instrucciones)
+    contenido = types.Content(role="user", parts=[part_archivo, part_texto])
+
+    max_intentos = 2
+    ultimo_error = None
+
+    for _ in range(max_intentos):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.6-flash",
+                contents=[contenido],
+                config=CONFIG_RAPIDA
+            )
+            data = json.loads(response.text.strip())
+            if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
+                return data[0]
+            return data
+        except Exception as e:
+            ultimo_error = str(e)
+
+            if any(err in ultimo_error for err in ["429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE"]):
+                espera = 1.5
+                match_delay = re.search(r"retryDelay':\s*'(\d+)", ultimo_error)
+                if match_delay:
+                    espera = min(float(match_delay.group(1)) + 0.3, 4.0)
+                else:
+                    match_sec = re.search(r"retry in (\d+(?:\.\d+)?)s", ultimo_error)
+                    if match_sec:
+                        espera = min(float(match_sec.group(1)) + 0.3, 4.0)
+
+                time.sleep(espera)
+                continue
+
+            break
+
+    raise HTTPException(
+        status_code=500,
+        detail=f"Error en el procesamiento de visión/IA: {ultimo_error}"
+    )
+
+
+def _es_hoja_taragui_interna(res: dict) -> bool:
+    if bool(res.get("ignorar_hoja_taragui")):
+        return True
+    rem_rs = str((res.get("rem") or {}).get("rs") or "").upper()
+    dest_rs = str((res.get("dest") or {}).get("rs") or "").upper()
+    if "TARAGUI" in rem_rs and "RAOSA" in dest_rs:
+        return True
+    if "RAOSA" in dest_rs and not rem_rs:
+        return True
+    return False
+
+
+def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
+    print(f"[CONSOLIDAR] Cantidad de hojas recibidas: {len(resultados_por_pagina)}", flush=True)
+
+    hojas_validas = []
+    valores_respaldo_taragui = []
+
+    for idx, res in enumerate(resultados_por_pagina):
+        if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
+            res = res[0]
+        if not isinstance(res, dict):
+            print(f"[CONSOLIDAR] Hoja {idx + 1} sin dict válido: {res}", flush=True)
+            continue
+
+        monto_respaldo = parsear_monto(res.get("valor_declarado_respaldo"))
+        if monto_respaldo is not None and monto_respaldo > 0:
+            valores_respaldo_taragui.append(monto_respaldo)
+
+        if _es_hoja_taragui_interna(res) and len(resultados_por_pagina) > 1:
+            print(f"[CONSOLIDAR] Hoja {idx + 1} ignorada (Guía interna Taragüi -> Raosa, respaldo={monto_respaldo})", flush=True)
+            continue
+        hojas_validas.append((idx, res))
+
+    if not hojas_validas:
+        hojas_validas = [
+            (idx, res[0] if isinstance(res, list) and res else res)
+            for idx, res in enumerate(resultados_por_pagina)
+            if isinstance(res, dict) or (isinstance(res, list) and res and isinstance(res[0], dict))
+        ]
+
+    guia_taragui_ref = next(
+        (res for _, res in hojas_validas if bool(res.get("es_guia_taragui_completa"))),
+        None
+    )
+
+    base_rem = None
+    base_dest = None
+    base_flete = None
+    todos_detectados = []
+
+    if guia_taragui_ref is not None:
+        base_rem = guia_taragui_ref.get("rem")
+        base_dest = guia_taragui_ref.get("dest")
+        base_flete = guia_taragui_ref.get("flete")
+        for item in (guia_taragui_ref.get("comprobantes_detectados") or []):
+            if isinstance(item, dict):
+                todos_detectados.append(item)
+    else:
+        for idx, res in hojas_validas:
+            detectados_hoja = res.get("comprobantes_detectados") or []
+            print(f"[CONSOLIDAR] Hoja {idx + 1} detectados: {detectados_hoja}", flush=True)
+
+            rem_actual = res.get("rem")
+            if isinstance(rem_actual, dict) and rem_actual.get("rs"):
+                if base_rem is None or rem_actual.get("rs") in {
+                    "EXPRESO LUJAN DE CUYO S.A.",
+                    "ESA LOGISTICA S.A.",
+                    "ENTREGAR S.A."
+                }:
+                    base_rem = rem_actual
+
+            dest_actual = res.get("dest")
+            if isinstance(dest_actual, dict) and dest_actual.get("rs"):
+                if base_dest is None:
+                    base_dest = dest_actual
+
+            flete_actual = res.get("flete")
+            if isinstance(flete_actual, dict):
+                if base_flete is None or flete_actual.get("cond_pago") == "ORIGEN":
+                    base_flete = flete_actual
+
+            for item in detectados_hoja:
+                if isinstance(item, dict):
+                    todos_detectados.append(item)
+
+    remitos_validos = []
+    facturas_validas = []
+    guias_validas = []
+
+    for item in todos_detectados:
+        tipo = str(item.get("tipo") or "").strip().upper()
+        nro_norm = normalizar_nro_12_digitos(item.get("nro"))
+        monto = parsear_monto(item.get("valor"))
+
+        if not nro_norm:
+            continue
+
+        entrada = {"nro": nro_norm, "valor": monto}
+        if "REM" in tipo:
+            remitos_validos.append(entrada)
+        elif "FAC" in tipo:
+            facturas_validas.append(entrada)
+        elif "GUIA" in tipo:
+            guias_validas.append(entrada)
+
+    if guia_taragui_ref is not None:
+        seleccionados = guias_validas or remitos_validos or facturas_validas
+    else:
+        seleccionados = remitos_validos if remitos_validos else (facturas_validas or guias_validas)
+
+    vistos = {}
+    for item in seleccionados:
+        nro_actual = item["nro"]
+        valor_actual = item["valor"]
+        if nro_actual not in vistos:
+            vistos[nro_actual] = valor_actual
+        else:
+            if vistos[nro_actual] is None and valor_actual is not None:
+                vistos[nro_actual] = valor_actual
+
+    numeros_unicos = list(vistos.keys())
+    nro_principal = numeros_unicos[0] if numeros_unicos else None
+    otros_nro = numeros_unicos[1:] if len(numeros_unicos) > 1 else []
+
+    valores_numericos = [v for v in vistos.values() if v is not None]
+
+    # Caso 1: si el remito del cliente no trae valor declarado, usar el de Expreso Taragüi
+    if not valores_numericos and valores_respaldo_taragui and nro_principal is not None:
+        respaldo_elegido = round(sum(valores_respaldo_taragui), 2)
+        vistos[nro_principal] = respaldo_elegido
+        valores_numericos = [respaldo_elegido]
+
+    detalle_comprobantes = [
+        {"nro": nro_key, "valor": val}
+        for nro_key, val in vistos.items()
+    ]
+
+    total_val_decl = round(sum(valores_numericos), 2) if valores_numericos else None
+
+    flete_final = base_flete or {
+        "cond_pago": "DESTINO",
+        "cr": False,
+        "monto_cr": None
+    }
+
+    if isinstance(base_rem, dict):
+        memoria_cuit = obtener_memoria_por_cuit(base_rem.get("cuit"))
+        if memoria_cuit and memoria_cuit.get("cond_pago") in {"ORIGEN", "DESTINO"}:
+            flete_final["cond_pago"] = memoria_cuit["cond_pago"]
+
+    print(f"[CONSOLIDAR] Final -> nro={nro_principal}, otros={otros_nro}, val_decl={total_val_decl}", flush=True)
+
+    return {
+        "rem": base_rem or {
+            "rs": None,
+            "cuit": None,
+            "dom": None,
+            "cod_loc": None,
+            "tel": {"prefijo": None, "numero": None},
+            "email": None
+        },
+        "dest": base_dest or {
+            "rs": None,
+            "cuit": None,
+            "dom": None,
+            "cod_loc": None,
+            "tel": {"prefijo": None, "numero": None},
+            "email": None
+        },
+        "comprob": {
+            "nro": nro_principal,
+            "otros_nro": otros_nro,
+            "val_decl": total_val_decl,
+            "comprobantes": detalle_comprobantes
+        },
+        "flete": flete_final
+    }
+
+
+def procesar_con_gemini(file_bytes: bytes, mime_type: str, background_tasks: BackgroundTasks | None = None) -> dict:
+    t_inicio = time.perf_counter()
+    print(f"[PROCESAR] MIME recibido: {mime_type}, HAS_FITZ={HAS_FITZ}", flush=True)
+    resultados_por_idx = {}
+
+    if mime_type == "application/pdf" and HAS_FITZ:
+        try:
+            doc_tmp = fitz.open(stream=file_bytes, filetype="pdf")
+            total_hojas = len(doc_tmp)
+            doc_tmp.close()
+            del doc_tmp
+
+            tamano_lote = 4
+            with ThreadPoolExecutor(max_workers=tamano_lote) as executor:
+                for inicio in range(0, total_hojas, tamano_lote):
+                    fin = min(inicio + tamano_lote, total_hojas)
+                    lote = renderizar_rango_pdf(file_bytes, inicio, fin)
+                    print(f"[PROCESAR] Tanda hojas {inicio + 1}-{fin}/{total_hojas}...", flush=True)
+
+                    futuros = {
+                        executor.submit(
+                            llamar_gemini_una_parte,
+                            hoja_bytes,
+                            hoja_mime,
+                            (idx > 0)
+                        ): idx
+                        for idx, hoja_bytes, hoja_mime in lote
+                    }
+
+                    for futuro in as_completed(futuros):
+                        idx_resuelto = futuros[futuro]
+                        resultados_por_idx[idx_resuelto] = futuro.result()
+
+                    del lote, futuros
+
+            resultados_hojas = [resultados_por_idx[i] for i in sorted(resultados_por_idx.keys())]
+        except Exception as exc:
+            print(f"[PROCESAR] Fallback PDF directo tras error en tandas: {exc}", flush=True)
+            resultados_hojas = [llamar_gemini_una_parte(file_bytes, mime_type, es_pagina_adicional=False)]
+    else:
+        print("[PROCESAR] Procesando hoja 1/1...", flush=True)
+        resultados_hojas = [
+            llamar_gemini_una_parte(file_bytes, mime_type, es_pagina_adicional=False)
+        ]
+
+    del file_bytes, resultados_por_idx
+    gc.collect()
+
+    resultado_final = consolidar_resultados_paginas(resultados_hojas)
+    if background_tasks is not None:
+        background_tasks.add_task(enviar_a_google_sheets, resultado_final)
+    else:
+        enviar_a_google_sheets(resultado_final)
+
+    print(f"[PROCESAR] Tiempo total de procesamiento: {time.perf_counter() - t_inicio:.2f}s", flush=True)
+    return resultado_final
+
+
+@app.get("/")
+def home():
+    return {"status": "online", "service": "API Remitos y Facturas Raosa"}
+
+
+@app.get("/estadisticas/diarias")
+def estadisticas_diarias():
+    hoy = datetime.now().strftime("%Y-%m-%d")
+    return {
+        "fecha_actual": hoy,
+        "llamados_hoy": registro_llamados[hoy],
+        "historico_por_dia": dict(registro_llamados)
+    }
+
+
+@app.post("/refrescar-memoria")
+@app.get("/refrescar-memoria")
+def endpoint_refrescar_memoria():
+    total = refrescar_memoria_historica()
+    return {
+        "status": "ok",
+        "registros_validados_en_cache": total
+    }
+
+
+@app.get("/procesar-remito")
+@app.get("/procesar-remito/")
+def procesar_remito_get(
+    background_tasks: BackgroundTasks,
+    archivo_url: str = Query(..., description="URL de Drive del comprobante")
+):
+    registrar_llamado()
+    file_bytes, mime_type = descargar_archivo_drive(archivo_url)
+    return procesar_con_gemini(file_bytes, mime_type, background_tasks)
+
+
+@app.post("/procesar-remito")
+@app.post("/procesar-remito/")
+def procesar_remito_post(payload: RemitoRequest, background_tasks: BackgroundTasks):
+    registrar_llamado()
+    file_bytes, mime_type = descargar_archivo_drive(payload.archivo_url)
+    return procesar_con_gemini(file_bytes, mime_type, background_tasks)
