@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.32.6"
+    version="2.32.7"
 )
 
 app.add_middleware(
@@ -451,7 +451,7 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
         - 'valor': Si es REMITO o GUIA de Expreso Taragüi completa, extrae su valor declarado o importe monetario impreso (como "MONTO GRAVADO", "VALORES DECLARADOS DE LAS MERCADERIAS" o valor declarado) en formato numérico (float). Analizá cada hoja por separado y extraé el importe de cada remito aunque haya varias páginas o leyendas comerciales (como "Sin cargo por acuerdo comercial" o notas de crédito); solo devolvé null si no figura ningún importe numérico explícito en ese comprobante o si aplica la excepción de remitos de Molinos redespachados por Expreso Luján de Cuyo sin importe monetario expreso. Si es FACTURA, su subtotal neto gravado sin IVA ni impuestos (float).
 
     - Flete:
-      * 'cond_pago': **SOLO** si se detecta redespacho de **Expreso Luján de Cuyo S.A.**, **ESA Logística S.A.** o **Entregar S.A.**, asigna obligatoriamente `'ORIGEN'`. En Guías de Expreso Taragüi con clientes reales, usá el valor indicado en `FLETE A COBRAR EN:`. En los demás casos, extrae `'ORIGEN'` o `'DESTINO'` según figure en el comprobante, o usa `'DESTINO'` por defecto si no está indicado.
+      * 'cond_pago': **SOLO** si se detecta redespacho de **Expreso Luján de Cuyo S.A.**, **ESA Logística S.A.**, **Entregar S.A.** o **Laboratorios Mar S.A.** (`CALVAROSO ROBERTO JOSE VICKY AEROTRANSPORTADORA`), asigna obligatoriamente `'ORIGEN'`. En Guías de Expreso Taragüi con clientes reales, usá el valor indicado en `FLETE A COBRAR EN:`. En los demás casos, extrae `'ORIGEN'` o `'DESTINO'` según figure en el comprobante, o usa `'DESTINO'` por defecto si no está indicado.
       * 'cr': true si indica contrarreembolso o C/R, de lo contrario false.
       * 'monto_cr': Monto numérico si hay contrarreembolso, de lo contrario null.
     - EXCLUYE COMPLETAMENTE: fecha del comprobante, códigos postales, datos de carga, observaciones y total general con impuestos de las facturas.
@@ -661,7 +661,8 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
         if cuit_dest_limpio:
             base_dest["cuit"] = cuit_dest_limpio
 
-    if _es_remitente_laboratorios_mar(base_rem):
+    es_lab_mar = _es_remitente_laboratorios_mar(base_rem)
+    if es_lab_mar:
         base_rem = {
             "rs": DATOS_MAESTROS_LABORATORIOS_MAR["rs"],
             "cuit": DATOS_MAESTROS_LABORATORIOS_MAR["cuit"],
@@ -698,7 +699,7 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
 
     if guia_taragui_ref is not None:
         seleccionados = guias_validas or remitos_reales or remitos_en_guia or facturas_validas
-    elif _es_remitente_laboratorios_mar(base_rem) and guias_validas:
+    elif es_lab_mar and guias_validas:
         remitos_a_usar = remitos_reales if remitos_reales else remitos_en_guia
         seleccionados = guias_validas + remitos_a_usar
     else:
@@ -752,6 +753,9 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
             memoria_cuit = obtener_memoria_por_cuit(base_rem.get("cuit"))
             if memoria_cuit and memoria_cuit.get("cond_pago") in {"ORIGEN", "DESTINO"}:
                 flete_final["cond_pago"] = memoria_cuit["cond_pago"]
+
+    if es_lab_mar:
+        flete_final["cond_pago"] = "ORIGEN"
 
     print(f"[CONSOLIDAR] Final -> nro={nro_principal}, otros={otros_nro}, val_decl={total_val_decl}", flush=True)
 
