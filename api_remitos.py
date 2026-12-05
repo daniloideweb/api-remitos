@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.32.5"
+    version="2.32.6"
 )
 
 app.add_middleware(
@@ -379,7 +379,7 @@ CONFIG_RAPIDA = _construir_config_rapida()
 
 def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicional: bool = False) -> dict:
     contexto_hoja = (
-        "Esta es una página adicional del mismo legajo. Enfocate en extraer los comprobantes y sus respectivos importes presentes en esta hoja (y los datos de remitente/destinatario si la primera hoja era una guía interna de Expreso Taragüi hacia Transporte Raosa)."
+        "Esta es una página adicional del mismo legajo. Enfocate en extraer los comprobantes y sus respectivos importes presentes en esta hoja (y los datos de remitente/destinatario si la primera hoja era una guía interna de Expreso Taragüi hacia Transporte Raosa, o el CUIT del destinatario si figura en el remito)."
         if es_pagina_adicional
         else "Analiza este comprobante o primera hoja del envío y extrae los datos solicitados."
     )
@@ -387,7 +387,7 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
     bloque_localidades = (
         f"LISTADO OFICIAL DE LOCALIDADES Y CÓDIGOS:\n{LISTADO_LOCALIDADES}"
         if not es_pagina_adicional
-        else "Para 'cod_loc' en páginas adicionales, extrae el código correspondiente del destino si esta hoja contiene el remito principal, o coloca null si ya fue cubierto."
+        else "Para 'cod_loc' en páginas adicionales, extrae el código correspondiente del destino solo si falta; si esta hoja contiene el CUIT del destinatario ('C.U.I.T.:' en el bloque Señor/es), extraelo en 'dest.cuit' sin guiones."
     )
 
     plantilla_prompt = """
@@ -435,8 +435,9 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
              - email: "maramburu@monroeamericana.com.ar"
         Si no existe ningún sello de redespacho, ni es Laboratorios Mar, ni es una Guía completa de Taragüi, extrae los datos habituales del membrete superior del documento.
         Para el correo ('email') del remitente, extraelo si figura; si no, coloca null.
-      * Destinatario ('dest.rs'):
+      * Destinatario ('dest.rs' y 'dest.cuit'):
         Si el destinatario corresponde a una persona física (por ejemplo, cuando figura con DNI o es claramente el nombre y apellido de una persona y NO una empresa, sociedad o comercio), devolvelo en formato **Apellido(s) primero y Nombre(s) después**, sin coma (ej. si figura "Jose Nicolas Gimenez", devolvé "Gimenez Jose Nicolas"). Si es una empresa, razón social o comercio (S.A., S.R.L., SAS, Ltda., Coop., Suc., Hnos, etc.) o ya viene como apellido y nombre, respetá su denominación tal como figura.
+        Extraé también el CUIT/DNI del destinatario en `'dest.cuit'` sin guiones (por ejemplo, si en el bloque del cliente figura `C.U.I.T.: 30-71757311-7`, devolvé `"30717573117"`).
       * Teléfono ('tel'): Extrae un único número telefónico priorizando celular ('prefijo' sin el 0 inicial, 'numero' sin el prefijo móvil 15). Si no existe, null.
     - Código de Localidad ('cod_loc') para el Destinatario: Búscala en el Listado Oficial y asigna el código numérico correspondiente (ej: "00001"). Si no se encuentra, coloca null.
     - CUIT / DNI: El campo 'cuit' debe extraerse SIN guiones ni separadores (11 dígitos para empresas, 8 para DNI). Si no hay CUIT o DNI explícito, coloca null.
@@ -638,9 +639,11 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
                     base_rem = rem_actual
 
             dest_actual = res.get("dest")
-            if isinstance(dest_actual, dict) and dest_actual.get("rs"):
-                if base_dest is None:
+            if isinstance(dest_actual, dict):
+                if base_dest is None and dest_actual.get("rs"):
                     base_dest = dest_actual
+                elif isinstance(base_dest, dict) and not base_dest.get("cuit") and dest_actual.get("cuit"):
+                    base_dest["cuit"] = re.sub(r"\D", "", str(dest_actual.get("cuit"))) or dest_actual.get("cuit")
 
             flete_actual = res.get("flete")
             if isinstance(flete_actual, dict):
@@ -652,6 +655,11 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
                     copia_item = dict(item)
                     copia_item["_desde_hoja_guia"] = hoja_tiene_guia
                     todos_detectados.append(copia_item)
+
+    if isinstance(base_dest, dict) and base_dest.get("cuit"):
+        cuit_dest_limpio = re.sub(r"\D", "", str(base_dest.get("cuit")))
+        if cuit_dest_limpio:
+            base_dest["cuit"] = cuit_dest_limpio
 
     if _es_remitente_laboratorios_mar(base_rem):
         base_rem = {
