@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.32.4"
+    version="2.32.5"
 )
 
 app.add_middleware(
@@ -330,6 +330,10 @@ def normalizar_nro_12_digitos(nro_raw) -> str | None:
     return digitos[-12:]
 
 
+def _clave_dedup_comprobante(nro_12: str) -> str:
+    return nro_12[-8:] if len(nro_12) >= 8 else nro_12
+
+
 def parsear_monto(valor) -> float | None:
     if valor is None or isinstance(valor, bool):
         return None
@@ -439,7 +443,8 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
 
     - Comprobantes en esta hoja ('comprobantes_detectados'):
       * Enumera en orden de aparición cada comprobante visible en esta hoja:
-        - 'tipo': "GUIA" si es una Guía de Entrega o Guía de Carga, "REMITO" si es un remito, o "FACTURA" si es una factura. En Guías de Entrega de Laboratorios Mar (ej. "GUÍA DE ENTREGA Nro de 15448" con filas "REMITO/111772", "REMITO/111773", "REMITO/111774"), listá primero la GUIA (ej. tipo "GUIA", nro "15448") y luego cada REMITO listado (ej. tipo "REMITO", nro "111772", etc.).
+        - 'tipo': "GUIA" si es una Guía de Entrega o Guía de Carga, "REMITO" si es un remito, o "FACTURA" si es una factura.
+          IMPORTANTE PARA GUÍAS DE ENTREGA DE LABORATORIOS MAR: Si esta hoja es una "GUÍA DE ENTREGA" de Laboratorios Mar (ej. "GUÍA DE ENTREGA Nro de 15448"), listá **únicamente** la GUIA (tipo "GUIA", ej. nro "15448") y **NO** agregues los números de remito listados en la tabla de la guía, ya que los remitos reales vienen en sus propias hojas. En las hojas de remitos reales de Laboratorios Mar (ej. "Remito N°: 0001-00111772"), listá cada remito real como tipo "REMITO" con su número completo.
         - 'nro': Número del comprobante normalizado a 12 dígitos continuos sin letras ni guiones (4 dígitos de punto de venta + 8 dígitos de número, ej. "1208-11326" -> "120800011326" o "R00108-00217613" -> "010800217613").
           REGLA SAP (MOLINOS RÍO DE LA PLATA + EXPRESO LUJÁN DE CUYO): Si el comprobante corresponde a Molinos Río de la Plata y está redespachado por Expreso Luján de Cuyo, **NO** uses el número superior del remito; tomá **estrictamente** el número del recuadro **"Entrega SAP"** (ej. si figura "0081039877", normalizalo a 12 dígitos -> "000081039877").
         - 'valor': Si es REMITO o GUIA de Expreso Taragüi completa, extrae su valor declarado o importe monetario impreso (como "MONTO GRAVADO", "VALORES DECLARADOS DE LAS MERCADERIAS" o valor declarado) en formato numérico (float). Analizá cada hoja por separado y extraé el importe de cada remito aunque haya varias páginas o leyendas comerciales (como "Sin cargo por acuerdo comercial" o notas de crédito); solo devolvé null si no figura ningún importe numérico explícito en ese comprobante o si aplica la excepción de remitos de Molinos redespachados por Expreso Luján de Cuyo sin importe monetario expreso. Si es FACTURA, su subtotal neto gravado sin IVA ni impuestos (float).
@@ -617,6 +622,12 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
             detectados_hoja = res.get("comprobantes_detectados") or []
             print(f"[CONSOLIDAR] Hoja {idx + 1} detectados: {detectados_hoja}", flush=True)
 
+            hoja_tiene_guia = any(
+                "GUIA" in str((d or {}).get("tipo") or "").strip().upper()
+                for d in detectados_hoja
+                if isinstance(d, dict)
+            )
+
             rem_actual = res.get("rem")
             if isinstance(rem_actual, dict) and (rem_actual.get("rs") or rem_actual.get("cuit")):
                 if base_rem is None or rem_actual.get("rs") in {
@@ -638,7 +649,9 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
 
             for item in detectados_hoja:
                 if isinstance(item, dict):
-                    todos_detectados.append(item)
+                    copia_item = dict(item)
+                    copia_item["_desde_hoja_guia"] = hoja_tiene_guia
+                    todos_detectados.append(copia_item)
 
     if _es_remitente_laboratorios_mar(base_rem):
         base_rem = {
@@ -650,7 +663,8 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
             "email": DATOS_MAESTROS_LABORATORIOS_MAR["email"]
         }
 
-    remitos_validos = []
+    remitos_reales = []
+    remitos_en_guia = []
     facturas_validas = []
     guias_validas = []
 
@@ -658,6 +672,7 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
         tipo = str(item.get("tipo") or "").strip().upper()
         nro_norm = normalizar_nro_12_digitos(item.get("nro"))
         monto = parsear_monto(item.get("valor"))
+        desde_hoja_guia = bool(item.get("_desde_hoja_guia"))
 
         if not nro_norm:
             continue
@@ -666,43 +681,52 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
         if "GUIA" in tipo:
             guias_validas.append(entrada)
         elif "REM" in tipo:
-            remitos_validos.append(entrada)
+            if desde_hoja_guia:
+                remitos_en_guia.append(entrada)
+            else:
+                remitos_reales.append(entrada)
         elif "FAC" in tipo:
             facturas_validas.append(entrada)
 
     if guia_taragui_ref is not None:
-        seleccionados = guias_validas or remitos_validos or facturas_validas
+        seleccionados = guias_validas or remitos_reales or remitos_en_guia or facturas_validas
     elif _es_remitente_laboratorios_mar(base_rem) and guias_validas:
-        # Guía como comprobante principal y remitos como extraordinarios
-        seleccionados = guias_validas + remitos_validos
+        remitos_a_usar = remitos_reales if remitos_reales else remitos_en_guia
+        seleccionados = guias_validas + remitos_a_usar
     else:
-        seleccionados = remitos_validos if remitos_validos else (facturas_validas or guias_validas)
+        remitos_todos = remitos_reales or remitos_en_guia
+        seleccionados = remitos_todos if remitos_todos else (facturas_validas or guias_validas)
 
     vistos = {}
     for item in seleccionados:
         nro_actual = item["nro"]
         valor_actual = item["valor"]
-        if nro_actual not in vistos:
-            vistos[nro_actual] = valor_actual
+        clave_dedup = _clave_dedup_comprobante(nro_actual)
+        if clave_dedup not in vistos:
+            vistos[clave_dedup] = {"nro": nro_actual, "valor": valor_actual}
         else:
-            if vistos[nro_actual] is None and valor_actual is not None:
-                vistos[nro_actual] = valor_actual
+            prev_nro = vistos[clave_dedup]["nro"]
+            if prev_nro.startswith("0000") and not nro_actual.startswith("0000"):
+                vistos[clave_dedup]["nro"] = nro_actual
+            if vistos[clave_dedup]["valor"] is None and valor_actual is not None:
+                vistos[clave_dedup]["valor"] = valor_actual
 
-    numeros_unicos = list(vistos.keys())
+    entradas_unicas = list(vistos.values())
+    numeros_unicos = [e["nro"] for e in entradas_unicas]
     nro_principal = numeros_unicos[0] if numeros_unicos else None
     otros_nro = numeros_unicos[1:] if len(numeros_unicos) > 1 else []
 
-    valores_numericos = [v for v in vistos.values() if v is not None]
+    valores_numericos = [e["valor"] for e in entradas_unicas if e["valor"] is not None]
 
     # Caso 1: si el remito del cliente no trae valor declarado, usar el de Expreso Taragüi
     if not valores_numericos and valores_respaldo_taragui and nro_principal is not None:
         respaldo_elegido = round(sum(valores_respaldo_taragui), 2)
-        vistos[nro_principal] = respaldo_elegido
+        entradas_unicas[0]["valor"] = respaldo_elegido
         valores_numericos = [respaldo_elegido]
 
     detalle_comprobantes = [
-        {"nro": nro_key, "valor": val}
-        for nro_key, val in vistos.items()
+        {"nro": e["nro"], "valor": e["valor"]}
+        for e in entradas_unicas
     ]
 
     total_val_decl = round(sum(valores_numericos), 2) if valores_numericos else None
