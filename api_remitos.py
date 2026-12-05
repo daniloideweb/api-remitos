@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.32.2"
+    version="2.32.3"
 )
 
 app.add_middleware(
@@ -49,6 +49,14 @@ _memoria_cache = {
     "por_cuit": {}
 }
 
+# Archivo editable en el repo con CUITs de clientes que siempre llevan flete ORIGEN
+RUTA_CLIENTES_ORIGEN = os.path.join(os.path.dirname(__file__), "clientes_flete_origen.txt")
+CLIENTES_ORIGEN_TTL_SEGUNDOS = 60
+_clientes_origen_cache = {
+    "cargado_en": 0.0,
+    "cuits": set()
+}
+
 # Registro en memoria para el conteo de llamados diarios (clave: "YYYY-MM-DD")
 registro_llamados = defaultdict(int)
 
@@ -56,6 +64,35 @@ registro_llamados = defaultdict(int)
 def registrar_llamado():
     hoy = datetime.now().strftime("%Y-%m-%d")
     registro_llamados[hoy] += 1
+
+
+def obtener_cuits_flete_origen() -> set[str]:
+    ahora = time.time()
+    if (ahora - _clientes_origen_cache["cargado_en"]) <= CLIENTES_ORIGEN_TTL_SEGUNDOS and _clientes_origen_cache["cuits"]:
+        return _clientes_origen_cache["cuits"]
+
+    cuits = set()
+    try:
+        if os.path.exists(RUTA_CLIENTES_ORIGEN):
+            with open(RUTA_CLIENTES_ORIGEN, "r", encoding="utf-8") as f:
+                for linea in f:
+                    limpia = linea.split("#", 1)[0].strip()
+                    digitos = re.sub(r"\D", "", limpia)
+                    if len(digitos) in (8, 11):
+                        cuits.add(digitos)
+    except Exception:
+        pass
+
+    _clientes_origen_cache["cuits"] = cuits
+    _clientes_origen_cache["cargado_en"] = ahora
+    return cuits
+
+
+def es_cliente_flete_origen(cuit: str | None) -> bool:
+    if not cuit:
+        return False
+    clave = re.sub(r"\D", "", str(cuit))
+    return bool(clave) and clave in obtener_cuits_flete_origen()
 
 
 def refrescar_memoria_historica() -> int:
@@ -636,9 +673,12 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
     }
 
     if isinstance(base_rem, dict):
-        memoria_cuit = obtener_memoria_por_cuit(base_rem.get("cuit"))
-        if memoria_cuit and memoria_cuit.get("cond_pago") in {"ORIGEN", "DESTINO"}:
-            flete_final["cond_pago"] = memoria_cuit["cond_pago"]
+        if es_cliente_flete_origen(base_rem.get("cuit")):
+            flete_final["cond_pago"] = "ORIGEN"
+        else:
+            memoria_cuit = obtener_memoria_por_cuit(base_rem.get("cuit"))
+            if memoria_cuit and memoria_cuit.get("cond_pago") in {"ORIGEN", "DESTINO"}:
+                flete_final["cond_pago"] = memoria_cuit["cond_pago"]
 
     print(f"[CONSOLIDAR] Final -> nro={nro_principal}, otros={otros_nro}, val_decl={total_val_decl}", flush=True)
 
