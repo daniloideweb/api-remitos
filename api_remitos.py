@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.31.4"
+    version="2.32.1"
 )
 
 app.add_middleware(
@@ -267,7 +267,14 @@ def descargar_archivo_drive(url: str) -> tuple[bytes, str]:
 def normalizar_nro_12_digitos(nro_raw) -> str | None:
     if not nro_raw:
         return None
-    digitos = re.sub(r"\D", "", str(nro_raw))
+    texto = str(nro_raw).strip()
+    match_pv = re.match(r"^[^\d]*(\d{1,4})\s*[-/]\s*(\d{1,8})[^\d]*$", texto)
+    if match_pv:
+        pv = match_pv.group(1).zfill(4)
+        num = match_pv.group(2).zfill(8)
+        return f"{pv}{num}"
+
+    digitos = re.sub(r"\D", "", texto)
     if not digitos:
         return None
     if len(digitos) == 12:
@@ -322,7 +329,7 @@ CONFIG_RAPIDA = _construir_config_rapida()
 
 def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicional: bool = False) -> dict:
     contexto_hoja = (
-        "Esta es una página adicional del mismo legajo. Enfocate en extraer los comprobantes y sus respectivos importes presentes en esta hoja."
+        "Esta es una página adicional del mismo legajo. Enfocate en extraer los comprobantes y sus respectivos importes presentes en esta hoja (y los datos de remitente/destinatario si la primera hoja era una guía interna de Expreso Taragüi hacia Transporte Raosa)."
         if es_pagina_adicional
         else "Analiza este comprobante o primera hoja del envío y extrae los datos solicitados."
     )
@@ -330,7 +337,7 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
     bloque_localidades = (
         f"LISTADO OFICIAL DE LOCALIDADES Y CÓDIGOS:\n{LISTADO_LOCALIDADES}"
         if not es_pagina_adicional
-        else "Para 'cod_loc' en páginas adicionales, coloca null salvo que sea indispensable."
+        else "Para 'cod_loc' en páginas adicionales, extrae el código correspondiente del destino si esta hoja contiene el remito principal, o coloca null si ya fue cubierto."
     )
 
     prompt_instrucciones = f"""
@@ -343,7 +350,15 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
     {bloque_localidades}
 
     REGLAS DE EXTRACCIÓN Y FORMATO:
-    - Remitente y Destinatario:
+    - CASO ESPECIAL REDESPACHO EXPRESO TARAGÜI S.R.L. (MUY IMPORTANTE):
+      Cuando el documento sea una **Guía de Carga o Factura de EXPRESO TARAGUI S.R.L.**, existen dos escenarios distintos:
+      1. **Guía de Taragüi dirigida a Transporte Raosa (`ignorar_hoja_taragui: true`)**: Si en la Guía de Taragüi el campo `REMITENTE` dice "EXPRESO TARAGUI" y/o el `DESTINATARIO` dice "TRANSPORTE RAOSA", esa hoja es solo una guía interna de traslado entre transportes y NO tiene los datos del envío. Marcá `"ignorar_hoja_taragui": true` y dejá `comprobantes_detectados: []` para que el sistema tome los datos del remito adjunto del cliente.
+      2. **Guía de Taragüi con datos reales de Remitente y Destinatario (`ignorar_hoja_taragui: false`, `es_guia_taragui_completa: true`)**: Si en la Guía de Taragüi el `REMITENTE` y el `DESTINATARIO` son los clientes reales del envío (por ejemplo, Remitente "ROS Y GRAN S.R.L" y Destinatario "CARAUNI HNOS"), debés tomar **esta Guía de Taragüi como referencia principal**:
+         - Extraé `rem` y `dest` directamente de los bloques `REMITENTE` y `DESTINATARIO` de la Guía de Taragüi (limpiando códigos internos entre paréntesis como `(136727)` o `(137432)` de la razón social).
+         - Para `comprobantes_detectados`: tomá **como número de comprobante el número de la Guía de Carga o Factura de Expreso Taragüi** (por ejemplo, `000100163492`, normalizado a 12 dígitos) y como `'valor'` el monto impreso en **`VALORES DECLARADOS DE LAS MERCADERIAS $`** (por ejemplo, `1599292.48`).
+         - Para `'cond_pago'`: extraé `'ORIGEN'` o `'DESTINO'` según indique **`FLETE A COBRAR EN:`** en la Guía de Taragüi (si dice `Origen` -> `'ORIGEN'`, si dice `Destino` -> `'DESTINO'`).
+
+    - Remitente y Destinatario (para el resto de los comprobantes):
       * Remitente ('rem'):
         Inspecciona el comprobante en busca de sellos o marcas de redespacho. Si detectas alguna de las siguientes empresas, debés asignar **estrictamente** los datos maestros oficiales de nuestra base (reemplazando al cliente original del membrete):
           1. **EXPRESO LUJAN DE CUYO S.A.** (Sello ovalado/circular rojo):
@@ -361,29 +376,31 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
              - cuit: "30707123873"
              - dom: "CORRIENTES Nº 531"
              - cod_loc: "00110"
-        Si no existe ningún sello de redespacho, extrae los datos habituales del membrete superior del documento.
+        Si no existe ningún sello de redespacho ni es una Guía completa de Taragüi, extrae los datos habituales del membrete superior del documento.
         Para el correo ('email') del remitente, extraelo si figura; si no, coloca null.
       * Destinatario ('dest.rs'):
-        Si el destinatario corresponde a una persona física (por ejemplo, cuando figura con DNI o es claramente el nombre y apellido de una persona y NO una empresa, sociedad o comercio), devolvelo en formato **Apellido(s) primero y Nombre(s) después**, sin coma (ej. si figura "Jose Nicolas Gimenez", devolvé "Gimenez Jose Nicolas"). Si es una empresa, razón social o comercio (S.A., S.R.L., SAS, Ltda., Coop., Suc., etc.) o ya viene como apellido y nombre, respetá su denominación tal como figura.
+        Si el destinatario corresponde a una persona física (por ejemplo, cuando figura con DNI o es claramente el nombre y apellido de una persona y NO una empresa, sociedad o comercio), devolvelo en formato **Apellido(s) primero y Nombre(s) después**, sin coma (ej. si figura "Jose Nicolas Gimenez", devolvé "Gimenez Jose Nicolas"). Si es una empresa, razón social o comercio (S.A., S.R.L., SAS, Ltda., Coop., Suc., Hnos, etc.) o ya viene como apellido y nombre, respetá su denominación tal como figura.
       * Teléfono ('tel'): Extrae un único número telefónico priorizando celular ('prefijo' sin el 0 inicial, 'numero' sin el prefijo móvil 15). Si no existe, null.
     - Código de Localidad ('cod_loc') para el Destinatario: Búscala en el Listado Oficial y asigna el código numérico correspondiente (ej: "00001"). Si no se encuentra, coloca null.
     - CUIT / DNI: El campo 'cuit' debe extraerse SIN guiones ni separadores (11 dígitos para empresas, 8 para DNI). Si no hay CUIT o DNI explícito, coloca null.
 
     - Comprobantes en esta hoja ('comprobantes_detectados'):
       * Enumera en orden de aparición cada comprobante visible en esta hoja:
-        - 'tipo': "REMITO" si es un remito, o "FACTURA" si es una factura.
-        - 'nro': Número del comprobante normalizado a 12 dígitos continuos sin letras ni guiones.
-          REGLA SAP (MOLINOS RÍO DE LA PLATA + EXPRESO LUJÁN DE CUYO): Si el comprobante corresponde a Molinos Río de la Plata y está redespachado por Expreso Luján de Cuyo, **NO** uses el número superior del remito; tomá **estrictamente** el número del recuadro **"Entrega SAP"** (ej. si figura "0081039877", normalizalo a 12 dígitos -> "000081039877"). Si el comprobante tiene recuadro **"Entrega SAP"** en este escenario SAP, ese valor de Entrega SAP es el número obligatorio del comprobante. En los demás comprobantes, usá 4 dígitos de punto de venta + 8 dígitos de número (ej. de "R00108-00217613" -> "010800217613").
-        - 'valor': Si es REMITO, extrae su valor declarado o importe monetario impreso (como "MONTO GRAVADO" o valor declarado) en formato numérico (float). Analizá cada hoja por separado y extraé el importe de cada remito aunque haya varias páginas o leyendas comerciales (como "Sin cargo por acuerdo comercial" o notas de crédito); solo devolvé null si no figura ningún importe numérico explícito en ese comprobante o si aplica la excepción de remitos de Molinos redespachados por Expreso Luján de Cuyo sin importe monetario expreso. Si es FACTURA, su subtotal neto gravado sin IVA ni impuestos (float).
+        - 'tipo': "REMITO" si es un remito, o "FACTURA" si es una factura (o "GUIA" si es una Guía de Carga de Expreso Taragüi con datos completos).
+        - 'nro': Número del comprobante normalizado a 12 dígitos continuos sin letras ni guiones (4 dígitos de punto de venta + 8 dígitos de número, ej. "1208-11326" -> "120800011326" o "R00108-00217613" -> "010800217613").
+          REGLA SAP (MOLINOS RÍO DE LA PLATA + EXPRESO LUJÁN DE CUYO): Si el comprobante corresponde a Molinos Río de la Plata y está redespachado por Expreso Luján de Cuyo, **NO** uses el número superior del remito; tomá **estrictamente** el número del recuadro **"Entrega SAP"** (ej. si figura "0081039877", normalizalo a 12 dígitos -> "000081039877").
+        - 'valor': Si es REMITO o GUIA de Expreso Taragüi completa, extrae su valor declarado o importe monetario impreso (como "MONTO GRAVADO", "VALORES DECLARADOS DE LAS MERCADERIAS" o valor declarado) en formato numérico (float). Analizá cada hoja por separado y extraé el importe de cada remito aunque haya varias páginas o leyendas comerciales (como "Sin cargo por acuerdo comercial" o notas de crédito); solo devolvé null si no figura ningún importe numérico explícito en ese comprobante o si aplica la excepción de remitos de Molinos redespachados por Expreso Luján de Cuyo sin importe monetario expreso. Si es FACTURA, su subtotal neto gravado sin IVA ni impuestos (float).
 
     - Flete:
-      * 'cond_pago': **SOLO** si se detecta redespacho de **Expreso Luján de Cuyo S.A.**, **ESA Logística S.A.** o **Entregar S.A.**, asigna obligatoriamente `'ORIGEN'`. En los demás casos, extrae `'ORIGEN'` o `'DESTINO'` según figure en el comprobante, o usa `'DESTINO'` por defecto si no está indicado.
+      * 'cond_pago': **SOLO** si se detecta redespacho de **Expreso Luján de Cuyo S.A.**, **ESA Logística S.A.** o **Entregar S.A.**, asigna obligatoriamente `'ORIGEN'`. En Guías de Expreso Taragüi con clientes reales, usá el valor indicado en `FLETE A COBRAR EN:`. En los demás casos, extrae `'ORIGEN'` o `'DESTINO'` según figure en el comprobante, o usa `'DESTINO'` por defecto si no está indicado.
       * 'cr': true si indica contrarreembolso o C/R, de lo contrario false.
       * 'monto_cr': Monto numérico si hay contrarreembolso, de lo contrario null.
     - EXCLUYE COMPLETAMENTE: fecha del comprobante, códigos postales, datos de carga, observaciones y total general con impuestos de las facturas.
 
     Estructura JSON ESTRICTA Y FIJA (Mantener siempre todas las claves devolviendo null si están vacías):
     {{
+      "ignorar_hoja_taragui": bool,
+      "es_guia_taragui_completa": bool,
       "rem": {{
         "rs": str o null,
         "cuit": str o null,
@@ -465,50 +482,88 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
     )
 
 
+def _es_hoja_taragui_interna(res: dict) -> bool:
+    if bool(res.get("ignorar_hoja_taragui")):
+        return True
+    rem_rs = str((res.get("rem") or {}).get("rs") or "").upper()
+    dest_rs = str((res.get("dest") or {}).get("rs") or "").upper()
+    if "TARAGUI" in rem_rs and "RAOSA" in dest_rs:
+        return True
+    if "RAOSA" in dest_rs and not rem_rs:
+        return True
+    return False
+
+
 def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
     print(f"[CONSOLIDAR] Cantidad de hojas recibidas: {len(resultados_por_pagina)}", flush=True)
-    base_rem = None
-    base_dest = None
-    base_flete = None
 
-    todos_detectados = []
-
+    hojas_validas = []
     for idx, res in enumerate(resultados_por_pagina):
         if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
             res = res[0]
-
         if not isinstance(res, dict):
             print(f"[CONSOLIDAR] Hoja {idx + 1} sin dict válido: {res}", flush=True)
             continue
+        if _es_hoja_taragui_interna(res) and len(resultados_por_pagina) > 1:
+            print(f"[CONSOLIDAR] Hoja {idx + 1} ignorada (Guía interna Taragüi -> Raosa)", flush=True)
+            continue
+        hojas_validas.append((idx, res))
 
-        detectados_hoja = res.get("comprobantes_detectados") or []
-        print(f"[CONSOLIDAR] Hoja {idx + 1} detectados: {detectados_hoja}", flush=True)
+    if not hojas_validas:
+        hojas_validas = [
+            (idx, res[0] if isinstance(res, list) and res else res)
+            for idx, res in enumerate(resultados_por_pagina)
+            if isinstance(res, dict) or (isinstance(res, list) and res and isinstance(res[0], dict))
+        ]
 
-        rem_actual = res.get("rem")
-        if isinstance(rem_actual, dict) and rem_actual.get("rs"):
-            if base_rem is None or rem_actual.get("rs") in {
-                "EXPRESO LUJAN DE CUYO S.A.",
-                "ESA LOGISTICA S.A.",
-                "ENTREGAR S.A."
-            }:
-                base_rem = rem_actual
+    guia_taragui_ref = next(
+        (res for _, res in hojas_validas if bool(res.get("es_guia_taragui_completa"))),
+        None
+    )
 
-        dest_actual = res.get("dest")
-        if isinstance(dest_actual, dict) and dest_actual.get("rs"):
-            if base_dest is None:
-                base_dest = dest_actual
+    base_rem = None
+    base_dest = None
+    base_flete = None
+    todos_detectados = []
 
-        flete_actual = res.get("flete")
-        if isinstance(flete_actual, dict):
-            if base_flete is None or flete_actual.get("cond_pago") == "ORIGEN":
-                base_flete = flete_actual
-
-        for item in detectados_hoja:
+    if guia_taragui_ref is not None:
+        base_rem = guia_taragui_ref.get("rem")
+        base_dest = guia_taragui_ref.get("dest")
+        base_flete = guia_taragui_ref.get("flete")
+        for item in (guia_taragui_ref.get("comprobantes_detectados") or []):
             if isinstance(item, dict):
                 todos_detectados.append(item)
+    else:
+        for idx, res in hojas_validas:
+            detectados_hoja = res.get("comprobantes_detectados") or []
+            print(f"[CONSOLIDAR] Hoja {idx + 1} detectados: {detectados_hoja}", flush=True)
+
+            rem_actual = res.get("rem")
+            if isinstance(rem_actual, dict) and rem_actual.get("rs"):
+                if base_rem is None or rem_actual.get("rs") in {
+                    "EXPRESO LUJAN DE CUYO S.A.",
+                    "ESA LOGISTICA S.A.",
+                    "ENTREGAR S.A."
+                }:
+                    base_rem = rem_actual
+
+            dest_actual = res.get("dest")
+            if isinstance(dest_actual, dict) and dest_actual.get("rs"):
+                if base_dest is None:
+                    base_dest = dest_actual
+
+            flete_actual = res.get("flete")
+            if isinstance(flete_actual, dict):
+                if base_flete is None or flete_actual.get("cond_pago") == "ORIGEN":
+                    base_flete = flete_actual
+
+            for item in detectados_hoja:
+                if isinstance(item, dict):
+                    todos_detectados.append(item)
 
     remitos_validos = []
     facturas_validas = []
+    guias_validas = []
 
     for item in todos_detectados:
         tipo = str(item.get("tipo") or "").strip().upper()
@@ -523,8 +578,13 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
             remitos_validos.append(entrada)
         elif "FAC" in tipo:
             facturas_validas.append(entrada)
+        elif "GUIA" in tipo:
+            guias_validas.append(entrada)
 
-    seleccionados = remitos_validos if remitos_validos else facturas_validas
+    if guia_taragui_ref is not None:
+        seleccionados = guias_validas or remitos_validos or facturas_validas
+    else:
+        seleccionados = remitos_validos if remitos_validos else (facturas_validas or guias_validas)
 
     vistos = {}
     for item in seleccionados:
