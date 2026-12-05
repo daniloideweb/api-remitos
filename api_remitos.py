@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.32.3"
+    version="2.32.4"
 )
 
 app.add_middleware(
@@ -55,6 +55,15 @@ CLIENTES_ORIGEN_TTL_SEGUNDOS = 60
 _clientes_origen_cache = {
     "cargado_en": 0.0,
     "cuits": set()
+}
+
+DATOS_MAESTROS_LABORATORIOS_MAR = {
+    "rs": "CALVAROSO ROBERTO JOSE VICKY AEROTRANSPORTADORA",
+    "cuit": "20085918525",
+    "dom": "FRAGATA PTE. SARMIENTO 2163",
+    "cod_loc": "00110",
+    "tel": {"prefijo": "11", "numero": "54102655"},
+    "email": "maramburu@monroeamericana.com.ar"
 }
 
 # Registro en memoria para el conteo de llamados diarios (clave: "YYYY-MM-DD")
@@ -397,7 +406,7 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
 
     - Remitente y Destinatario (para el resto de los comprobantes):
       * Remitente ('rem'):
-        Inspecciona el comprobante en busca de sellos o marcas de redespacho. Si detectas alguna de las siguientes empresas, debés asignar **estrictamente** los datos maestros oficiales de nuestra base (reemplazando al cliente original del membrete):
+        Inspecciona el comprobante en busca de sellos, marcas de redespacho o remitentes maestros. Si detectas alguna de las siguientes empresas/casos, debés asignar **estrictamente** los datos maestros oficiales de nuestra base (reemplazando al cliente original del membrete):
           1. **EXPRESO LUJAN DE CUYO S.A.** (Sello ovalado/circular rojo):
              - rs: "EXPRESO LUJAN DE CUYO S.A."
              - cuit: "30566258869"
@@ -413,7 +422,14 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
              - cuit: "30707123873"
              - dom: "CORRIENTES Nº 531"
              - cod_loc: "00110"
-        Si no existe ningún sello de redespacho ni es una Guía completa de Taragüi, extrae los datos habituales del membrete superior del documento.
+          4. **LABORATORIOS MAR S.A.** (Membrete "Laboratorios Mar S.A.", CUIT "30702070682" o Guía de Entrega de "laboratorios mar" / "VICKY de CALVAROSO ROBERTO"):
+             - rs: "CALVAROSO ROBERTO JOSE VICKY AEROTRANSPORTADORA"
+             - cuit: "20085918525"
+             - dom: "FRAGATA PTE. SARMIENTO 2163"
+             - cod_loc: "00110"
+             - tel: {"prefijo": "11", "numero": "54102655"}
+             - email: "maramburu@monroeamericana.com.ar"
+        Si no existe ningún sello de redespacho, ni es Laboratorios Mar, ni es una Guía completa de Taragüi, extrae los datos habituales del membrete superior del documento.
         Para el correo ('email') del remitente, extraelo si figura; si no, coloca null.
       * Destinatario ('dest.rs'):
         Si el destinatario corresponde a una persona física (por ejemplo, cuando figura con DNI o es claramente el nombre y apellido de una persona y NO una empresa, sociedad o comercio), devolvelo en formato **Apellido(s) primero y Nombre(s) después**, sin coma (ej. si figura "Jose Nicolas Gimenez", devolvé "Gimenez Jose Nicolas"). Si es una empresa, razón social o comercio (S.A., S.R.L., SAS, Ltda., Coop., Suc., Hnos, etc.) o ya viene como apellido y nombre, respetá su denominación tal como figura.
@@ -423,7 +439,7 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
 
     - Comprobantes en esta hoja ('comprobantes_detectados'):
       * Enumera en orden de aparición cada comprobante visible en esta hoja:
-        - 'tipo': "REMITO" si es un remito, o "FACTURA" si es una factura (o "GUIA" si es una Guía de Carga de Expreso Taragüi con datos completos).
+        - 'tipo': "GUIA" si es una Guía de Entrega o Guía de Carga, "REMITO" si es un remito, o "FACTURA" si es una factura. En Guías de Entrega de Laboratorios Mar (ej. "GUÍA DE ENTREGA Nro de 15448" con filas "REMITO/111772", "REMITO/111773", "REMITO/111774"), listá primero la GUIA (ej. tipo "GUIA", nro "15448") y luego cada REMITO listado (ej. tipo "REMITO", nro "111772", etc.).
         - 'nro': Número del comprobante normalizado a 12 dígitos continuos sin letras ni guiones (4 dígitos de punto de venta + 8 dígitos de número, ej. "1208-11326" -> "120800011326" o "R00108-00217613" -> "010800217613").
           REGLA SAP (MOLINOS RÍO DE LA PLATA + EXPRESO LUJÁN DE CUYO): Si el comprobante corresponde a Molinos Río de la Plata y está redespachado por Expreso Luján de Cuyo, **NO** uses el número superior del remito; tomá **estrictamente** el número del recuadro **"Entrega SAP"** (ej. si figura "0081039877", normalizalo a 12 dígitos -> "000081039877").
         - 'valor': Si es REMITO o GUIA de Expreso Taragüi completa, extrae su valor declarado o importe monetario impreso (como "MONTO GRAVADO", "VALORES DECLARADOS DE LAS MERCADERIAS" o valor declarado) en formato numérico (float). Analizá cada hoja por separado y extraé el importe de cada remito aunque haya varias páginas o leyendas comerciales (como "Sin cargo por acuerdo comercial" o notas de crédito); solo devolvé null si no figura ningún importe numérico explícito en ese comprobante o si aplica la excepción de remitos de Molinos redespachados por Expreso Luján de Cuyo sin importe monetario expreso. Si es FACTURA, su subtotal neto gravado sin IVA ni impuestos (float).
@@ -538,6 +554,18 @@ def _es_hoja_taragui_interna(res: dict) -> bool:
     return False
 
 
+def _es_remitente_laboratorios_mar(rem: dict | None) -> bool:
+    if not isinstance(rem, dict):
+        return False
+    cuit_limpio = re.sub(r"\D", "", str(rem.get("cuit") or ""))
+    rs_upper = str(rem.get("rs") or "").upper()
+    return (
+        cuit_limpio in {"30702070682", "20085918525"}
+        or "LABORATORIOS MAR" in rs_upper
+        or "CALVAROSO ROBERTO" in rs_upper
+    )
+
+
 def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
     print(f"[CONSOLIDAR] Cantidad de hojas recibidas: {len(resultados_por_pagina)}", flush=True)
 
@@ -590,12 +618,12 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
             print(f"[CONSOLIDAR] Hoja {idx + 1} detectados: {detectados_hoja}", flush=True)
 
             rem_actual = res.get("rem")
-            if isinstance(rem_actual, dict) and rem_actual.get("rs"):
+            if isinstance(rem_actual, dict) and (rem_actual.get("rs") or rem_actual.get("cuit")):
                 if base_rem is None or rem_actual.get("rs") in {
                     "EXPRESO LUJAN DE CUYO S.A.",
                     "ESA LOGISTICA S.A.",
                     "ENTREGAR S.A."
-                }:
+                } or _es_remitente_laboratorios_mar(rem_actual):
                     base_rem = rem_actual
 
             dest_actual = res.get("dest")
@@ -612,6 +640,16 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
                 if isinstance(item, dict):
                     todos_detectados.append(item)
 
+    if _es_remitente_laboratorios_mar(base_rem):
+        base_rem = {
+            "rs": DATOS_MAESTROS_LABORATORIOS_MAR["rs"],
+            "cuit": DATOS_MAESTROS_LABORATORIOS_MAR["cuit"],
+            "dom": DATOS_MAESTROS_LABORATORIOS_MAR["dom"],
+            "cod_loc": DATOS_MAESTROS_LABORATORIOS_MAR["cod_loc"],
+            "tel": dict(DATOS_MAESTROS_LABORATORIOS_MAR["tel"]),
+            "email": DATOS_MAESTROS_LABORATORIOS_MAR["email"]
+        }
+
     remitos_validos = []
     facturas_validas = []
     guias_validas = []
@@ -625,15 +663,18 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
             continue
 
         entrada = {"nro": nro_norm, "valor": monto}
-        if "REM" in tipo:
+        if "GUIA" in tipo:
+            guias_validas.append(entrada)
+        elif "REM" in tipo:
             remitos_validos.append(entrada)
         elif "FAC" in tipo:
             facturas_validas.append(entrada)
-        elif "GUIA" in tipo:
-            guias_validas.append(entrada)
 
     if guia_taragui_ref is not None:
         seleccionados = guias_validas or remitos_validos or facturas_validas
+    elif _es_remitente_laboratorios_mar(base_rem) and guias_validas:
+        # Guía como comprobante principal y remitos como extraordinarios
+        seleccionados = guias_validas + remitos_validos
     else:
         seleccionados = remitos_validos if remitos_validos else (facturas_validas or guias_validas)
 
