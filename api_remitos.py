@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.33.0"
+    version="2.33.1"
 )
 
 app.add_middleware(
@@ -859,4 +859,182 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
         seleccionados = remitos_todos if remitos_todos else (facturas_validas or guias_validas)
 
     vistos = {}
-    for item
+    for item in seleccionados:
+        nro_actual = item["nro"]
+        valor_actual = item["valor"]
+        clave_dedup = _clave_dedup_comprobante(nro_actual)
+        if clave_dedup not in vistos:
+            vistos[clave_dedup] = {"nro": nro_actual, "valor": valor_actual}
+        else:
+            prev_nro = vistos[clave_dedup]["nro"]
+            if prev_nro.startswith("0000") and not nro_actual.startswith("0000"):
+                vistos[clave_dedup]["nro"] = nro_actual
+            if vistos[clave_dedup]["valor"] is None and valor_actual is not None:
+                vistos[clave_dedup]["valor"] = valor_actual
+
+    entradas_unicas = list(vistos.values())
+    numeros_unicos = [e["nro"] for e in entradas_unicas]
+    nro_principal = numeros_unicos[0] if numeros_unicos else None
+    otros_nro = numeros_unicos[1:] if len(numeros_unicos) > 1 else []
+
+    valores_numericos = [e["valor"] for e in entradas_unicas if e["valor"] is not None]
+
+    # Caso 1: si el remito del cliente no trae valor declarado, usar el de Expreso Taragüi
+    if not valores_numericos and valores_respaldo_taragui and nro_principal is not None:
+        respaldo_elegido = round(sum(valores_respaldo_taragui), 2)
+        entradas_unicas[0]["valor"] = respaldo_elegido
+        valores_numericos = [respaldo_elegido]
+
+    detalle_comprobantes = [
+        {"nro": e["nro"], "valor": e["valor"]}
+        for e in entradas_unicas
+    ]
+
+    total_val_decl = round(sum(valores_numericos), 2) if valores_numericos else None
+
+    flete_final = base_flete or {
+        "cond_pago": "DESTINO",
+        "cr": False,
+        "monto_cr": None
+    }
+
+    if isinstance(base_rem, dict):
+        if es_cliente_flete_origen(base_rem.get("cuit")):
+            flete_final["cond_pago"] = "ORIGEN"
+        else:
+            memoria_cuit = obtener_memoria_por_cuit(base_rem.get("cuit"))
+            if memoria_cuit and memoria_cuit.get("cond_pago") in {"ORIGEN", "DESTINO"}:
+                flete_final["cond_pago"] = memoria_cuit["cond_pago"]
+
+    if es_lab_mar:
+        flete_final["cond_pago"] = "ORIGEN"
+
+    print(f"[CONSOLIDAR] Final -> nro={nro_principal}, otros={otros_nro}, val_decl={total_val_decl}", flush=True)
+
+    return {
+        "rem": base_rem or {
+            "rs": None,
+            "cuit": None,
+            "dom": None,
+            "cod_loc": None,
+            "tel": {"prefijo": None, "numero": None},
+            "email": None
+        },
+        "dest": base_dest or {
+            "rs": None,
+            "cuit": None,
+            "dom": None,
+            "cod_loc": None,
+            "tel": {"prefijo": None, "numero": None},
+            "email": None
+        },
+        "comprob": {
+            "nro": nro_principal,
+            "otros_nro": otros_nro,
+            "val_decl": total_val_decl,
+            "comprobantes": detalle_comprobantes
+        },
+        "flete": flete_final
+    }
+
+
+def procesar_con_gemini(file_bytes: bytes, mime_type: str, background_tasks: BackgroundTasks | None = None) -> dict:
+    t_inicio = time.perf_counter()
+    print(f"[PROCESAR] MIME recibido: {mime_type}, HAS_FITZ={HAS_FITZ}", flush=True)
+    resultados_por_idx = {}
+
+    if mime_type == "application/pdf" and HAS_FITZ:
+        try:
+            doc_tmp = fitz.open(stream=file_bytes, filetype="pdf")
+            total_hojas = len(doc_tmp)
+            doc_tmp.close()
+            del doc_tmp
+
+            tamano_lote = 4
+            with ThreadPoolExecutor(max_workers=tamano_lote) as executor:
+                for inicio in range(0, total_hojas, tamano_lote):
+                    fin = min(inicio + tamano_lote, total_hojas)
+                    lote = renderizar_rango_pdf(file_bytes, inicio, fin)
+                    print(f"[PROCESAR] Tanda hojas {inicio + 1}-{fin}/{total_hojas}...", flush=True)
+
+                    futuros = {
+                        executor.submit(
+                            llamar_gemini_una_parte,
+                            hoja_bytes,
+                            hoja_mime,
+                            (idx > 0)
+                        ): idx
+                        for idx, hoja_bytes, hoja_mime in lote
+                    }
+
+                    for futuro in as_completed(futuros):
+                        idx_resuelto = futuros[futuro]
+                        resultados_por_idx[idx_resuelto] = futuro.result()
+
+                    del lote, futuros
+
+            resultados_hojas = [resultados_por_idx[i] for i in sorted(resultados_por_idx.keys())]
+        except Exception as exc:
+            print(f"[PROCESAR] Fallback PDF directo tras error en tandas: {exc}", flush=True)
+            resultados_hojas = [llamar_gemini_una_parte(file_bytes, mime_type, es_pagina_adicional=False)]
+    else:
+        print("[PROCESAR] Procesando hoja 1/1...", flush=True)
+        resultados_hojas = [
+            llamar_gemini_una_parte(file_bytes, mime_type, es_pagina_adicional=False)
+        ]
+
+    del file_bytes, resultados_por_idx
+    gc.collect()
+
+    resultado_final = consolidar_resultados_paginas(resultados_hojas)
+    if background_tasks is not None:
+        background_tasks.add_task(enviar_a_google_sheets, resultado_final)
+    else:
+        enviar_a_google_sheets(resultado_final)
+
+    print(f"[PROCESAR] Tiempo total de procesamiento: {time.perf_counter() - t_inicio:.2f}s", flush=True)
+    return resultado_final
+
+
+@app.get("/")
+def home():
+    return {"status": "online", "service": "API Remitos y Facturas Raosa"}
+
+
+@app.get("/estadisticas/diarias")
+def estadisticas_diarias():
+    hoy = datetime.now().strftime("%Y-%m-%d")
+    return {
+        "fecha_actual": hoy,
+        "llamados_hoy": registro_llamados[hoy],
+        "historico_por_dia": dict(registro_llamados)
+    }
+
+
+@app.post("/refrescar-memoria")
+@app.get("/refrescar-memoria")
+def endpoint_refrescar_memoria():
+    total = refrescar_memoria_historica()
+    return {
+        "status": "ok",
+        "registros_validados_en_cache": total
+    }
+
+
+@app.get("/procesar-remito")
+@app.get("/procesar-remito/")
+def procesar_remito_get(
+    background_tasks: BackgroundTasks,
+    archivo_url: str = Query(..., description="URL de Drive del comprobante")
+):
+    registrar_llamado()
+    file_bytes, mime_type = descargar_archivo_drive(archivo_url)
+    return procesar_con_gemini(file_bytes, mime_type, background_tasks)
+
+
+@app.post("/procesar-remito")
+@app.post("/procesar-remito/")
+def procesar_remito_post(payload: RemitoRequest, background_tasks: BackgroundTasks):
+    registrar_llamado()
+    file_bytes, mime_type = descargar_archivo_drive(payload.archivo_url)
+    return procesar_con_gemini(file_bytes, mime_type, background_tasks)
