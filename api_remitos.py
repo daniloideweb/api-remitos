@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.32.7"
+    version="2.32.8"
 )
 
 app.add_middleware(
@@ -410,6 +410,9 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
 
     - Remitente y Destinatario (para el resto de los comprobantes):
       * Remitente ('rem'):
+        Los datos y el CUIT del remitente ('rem.rs' y 'rem.cuit') corresponden **siempre a la parte superior / encabezado / membrete del comprobante** (donde está la razón social que emite el documento).
+        **NUNCA** tomes el CUIT de la gráfica o imprenta que imprime el talonario/comprobante (habitualmente ubicado al pie / parte inferior junto a datos de imprenta, C.A.I., VTO, "Fecha de Impresión" o "Gráfica..."). Si en el encabezado figura un CUIT (por ejemplo `C.U.I.T. Nº 30-71205824-9` arriba), usá **ese** CUIT (`30712058249`) y descartá el CUIT de la imprenta de abajo.
+
         Inspecciona el comprobante en busca de sellos, marcas de redespacho o remitentes maestros. Si detectas alguna de las siguientes empresas/casos, debés asignar **estrictamente** los datos maestros oficiales de nuestra base (reemplazando al cliente original del membrete):
           1. **EXPRESO LUJAN DE CUYO S.A.** (Sello ovalado/circular rojo):
              - rs: "EXPRESO LUJAN DE CUYO S.A."
@@ -435,9 +438,10 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
              - email: "maramburu@monroeamericana.com.ar"
         Si no existe ningún sello de redespacho, ni es Laboratorios Mar, ni es una Guía completa de Taragüi, extrae los datos habituales del membrete superior del documento.
         Para el correo ('email') del remitente, extraelo si figura; si no, coloca null.
-      * Destinatario ('dest.rs' y 'dest.cuit'):
-        Si el destinatario corresponde a una persona física (por ejemplo, cuando figura con DNI o es claramente el nombre y apellido de una persona y NO una empresa, sociedad o comercio), devolvelo en formato **Apellido(s) primero y Nombre(s) después**, sin coma (ej. si figura "Jose Nicolas Gimenez", devolvé "Gimenez Jose Nicolas"). Si es una empresa, razón social o comercio (S.A., S.R.L., SAS, Ltda., Coop., Suc., Hnos, etc.) o ya viene como apellido y nombre, respetá su denominación tal como figura.
+      * Destinatario ('dest.rs', 'dest.cuit' y 'dest.dom'):
+        Si el destinatario corresponde a una persona física (por ejemplo, cuando figura con DNI o es claramente el nombre y apellido de una persona y NO una empresa, sociedad o comercio), devolvelo en formato **Apellido(s) primero y Nombre(s) después**, sin coma (ej. si figura "Jose Nicolas Gimenez", devolvé "Gimenez Jose Nicolas"). Si es una empresa, razón social o comercio (S.A., S.R.L., SAS, Ltda., Coop., Suc., Hnos, etc.) o ya viene como apellido y nombre, respetá su denominación tal como figura (sin comas).
         Extraé también el CUIT/DNI del destinatario en `'dest.cuit'` sin guiones (por ejemplo, si en el bloque del cliente figura `C.U.I.T.: 30-71757311-7`, devolvé `"30717573117"`).
+        Extraé el domicilio completo del destinatario en `'dest.dom'` sin recortar tramos finales.
       * Teléfono ('tel'): Extrae un único número telefónico priorizando celular ('prefijo' sin el 0 inicial, 'numero' sin el prefijo móvil 15). Si no existe, null.
     - Código de Localidad ('cod_loc') para el Destinatario: Búscala en el Listado Oficial y asigna el código numérico correspondiente (ej: "00001"). Si no se encuentra, coloca null.
     - CUIT / DNI: El campo 'cuit' debe extraerse SIN guiones ni separadores (11 dígitos para empresas, 8 para DNI). Si no hay CUIT o DNI explícito, coloca null.
@@ -572,6 +576,14 @@ def _es_remitente_laboratorios_mar(rem: dict | None) -> bool:
     )
 
 
+def _limpiar_nombre_sin_comas(nombre: str | None) -> str | None:
+    if not nombre:
+        return None
+    limpio = re.sub(r"\s*,\s*", " ", str(nombre))
+    limpio = re.sub(r"\s+", " ", limpio).strip()
+    return limpio or None
+
+
 def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
     print(f"[CONSOLIDAR] Cantidad de hojas recibidas: {len(resultados_por_pagina)}", flush=True)
 
@@ -656,10 +668,20 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
                     copia_item["_desde_hoja_guia"] = hoja_tiene_guia
                     todos_detectados.append(copia_item)
 
-    if isinstance(base_dest, dict) and base_dest.get("cuit"):
-        cuit_dest_limpio = re.sub(r"\D", "", str(base_dest.get("cuit")))
-        if cuit_dest_limpio:
-            base_dest["cuit"] = cuit_dest_limpio
+    if isinstance(base_rem, dict):
+        if base_rem.get("rs"):
+            base_rem["rs"] = _limpiar_nombre_sin_comas(base_rem.get("rs"))
+        if base_rem.get("cuit"):
+            cuit_rem_limpio = re.sub(r"\D", "", str(base_rem.get("cuit")))
+            base_rem["cuit"] = cuit_rem_limpio or None
+
+    if isinstance(base_dest, dict):
+        if base_dest.get("rs"):
+            base_dest["rs"] = _limpiar_nombre_sin_comas(base_dest.get("rs"))
+        if base_dest.get("cuit"):
+            cuit_dest_limpio = re.sub(r"\D", "", str(base_dest.get("cuit")))
+            if cuit_dest_limpio:
+                base_dest["cuit"] = cuit_dest_limpio
 
     es_lab_mar = _es_remitente_laboratorios_mar(base_rem)
     if es_lab_mar:
