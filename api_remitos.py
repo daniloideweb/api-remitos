@@ -24,7 +24,7 @@ except ImportError:
 app = FastAPI(
     title="API Extracción de Remitos y Facturas Raosa",
     description="Servicio de visión e IA con renderizado PDF por lotes, consolidación en Python, redespacho, caché histórico y persistencia en Sheets.",
-    version="2.32.8"
+    version="2.33.0"
 )
 
 app.add_middleware(
@@ -64,6 +64,80 @@ DATOS_MAESTROS_LABORATORIOS_MAR = {
     "cod_loc": "00110",
     "tel": {"prefijo": "11", "numero": "54102655"},
     "email": "maramburu@monroeamericana.com.ar"
+}
+
+# Indicativos interurbanos (prefijos de área) de Argentina (sin el 0 inicial)
+PREFIJOS_AR_2 = {"11"}
+
+PREFIJOS_AR_3 = {
+    "220", "221", "223", "230", "236", "249",
+    "260", "261", "264", "266",
+    "280", "291", "294", "297", "299",
+    "336", "341", "342", "343", "345", "348",
+    "351", "353", "358",
+    "362", "364",
+    "370", "376", "379",
+    "380", "381", "383", "385", "387", "388"
+}
+
+PREFIJOS_AR_4 = {
+    "2202", "2221", "2223", "2224", "2225", "2226", "2227", "2229",
+    "2241", "2242", "2243", "2244", "2245", "2246",
+    "2252", "2254", "2255", "2257",
+    "2261", "2262", "2264", "2265", "2266", "2267", "2268",
+    "2271", "2272", "2273", "2274",
+    "2281", "2283", "2284", "2285", "2286",
+    "2291", "2292", "2293", "2296", "2297",
+    "2302", "2314", "2316", "2317",
+    "2320", "2322", "2323", "2324", "2325", "2326",
+    "2331", "2333", "2334", "2335", "2336", "2337", "2338",
+    "2342", "2343", "2344", "2345", "2346",
+    "2352", "2353", "2354", "2355", "2356", "2357", "2358",
+    "2392", "2393", "2394", "2395", "2396",
+    "2473", "2474", "2475", "2477", "2478",
+    "2622", "2624", "2625", "2626",
+    "2646", "2647", "2648",
+    "2651", "2652", "2655", "2656", "2657", "2658",
+    "2901", "2902", "2903",
+    "2920", "2921", "2922", "2923", "2924", "2925", "2926", "2927", "2928", "2929",
+    "2931", "2932", "2933", "2934", "2935", "2936",
+    "2940", "2942", "2945", "2946", "2948",
+    "2952", "2953", "2954",
+    "2962", "2963", "2964", "2966",
+    "2982", "2983",
+    "3327", "3329", "3382", "3385", "3387", "3388",
+    "3400", "3401", "3402", "3404", "3405", "3406", "3407", "3408", "3409",
+    "3435", "3436", "3437", "3438",
+    "3442", "3444", "3445", "3446", "3447",
+    "3454", "3455", "3456", "3458",
+    "3460", "3462", "3463", "3464", "3465", "3466", "3467", "3468", "3469",
+    "3471", "3472", "3476",
+    "3482", "3483", "3487", "3489",
+    "3521", "3522", "3524", "3525",
+    "3532", "3533", "3537",
+    "3541", "3542", "3543", "3544", "3546", "3547", "3548", "3549",
+    "3562", "3563", "3564",
+    "3571", "3572", "3573", "3574", "3575", "3576",
+    "3582", "3583", "3584", "3585",
+    "3624",
+    "3644",
+    "3711", "3715", "3716", "3718",
+    "3721", "3722", "3725", "3726",
+    "3731", "3732", "3734", "3735",
+    "3741", "3743",
+    "3751", "3754", "3755", "3756", "3757", "3758",
+    "3764", "3765",
+    "3772", "3773", "3774", "3775", "3777",
+    "3781", "3782", "3786",
+    "3794", "3795",
+    "3821", "3825", "3826", "3827",
+    "3832", "3835", "3837", "3838",
+    "3841", "3843", "3844", "3845", "3846",
+    "3854", "3855", "3856", "3857", "3858",
+    "3861", "3862", "3863", "3865", "3867", "3868", "3869",
+    "3873", "3876", "3877", "3878",
+    "3885", "3886", "3887", "3888",
+    "3891", "3892", "3894", "3896"
 }
 
 # Registro en memoria para el conteo de llamados diarios (clave: "YYYY-MM-DD")
@@ -275,7 +349,7 @@ def descargar_archivo_drive(url: str) -> tuple[bytes, str]:
     file_id = obtener_id_drive(url)
     session = requests.Session()
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/36.0"
     }
 
     download_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&authuser=0"
@@ -362,6 +436,60 @@ def parsear_monto(valor) -> float | None:
         return None
 
 
+def _limpiar_15_movil(num: str) -> str:
+    if num.startswith("15") and len(num) > 7:
+        return num[2:]
+    return num
+
+
+def _normalizar_telefono(tel: dict | None) -> dict:
+    if not isinstance(tel, dict):
+        return {"prefijo": None, "numero": None}
+
+    pref = re.sub(r"\D", "", str(tel.get("prefijo") or "")).lstrip("0")
+    num = _limpiar_15_movil(re.sub(r"\D", "", str(tel.get("numero") or "")))
+
+    combinado = f"{pref}{num}"
+    if combinado.startswith("0") and len(combinado) > 1:
+        combinado = combinado.lstrip("0")
+
+    if not combinado:
+        return {"prefijo": None, "numero": None}
+
+    # Prioridad 1: prefijos de 3 dígitos explícitos como 364 (evitando que 3644 absorba el 4 del número local)
+    if combinado.startswith("364") and len(combinado) > 3:
+        return {
+            "prefijo": "364",
+            "numero": _limpiar_15_movil(combinado[3:]) or None
+        }
+
+    # Prioridad 2: prefijo de 2 dígitos (ej. 11)
+    if len(combinado) > 2 and combinado[:2] in PREFIJOS_AR_2:
+        return {
+            "prefijo": combinado[:2],
+            "numero": _limpiar_15_movil(combinado[2:]) or None
+        }
+
+    # Prioridad 3: prefijos de 3 dígitos del país
+    if len(combinado) > 3 and combinado[:3] in PREFIJOS_AR_3:
+        return {
+            "prefijo": combinado[:3],
+            "numero": _limpiar_15_movil(combinado[3:]) or None
+        }
+
+    # Prioridad 4: prefijos de 4 dígitos del país
+    if len(combinado) > 4 and combinado[:4] in PREFIJOS_AR_4:
+        return {
+            "prefijo": combinado[:4],
+            "numero": _limpiar_15_movil(combinado[4:]) or None
+        }
+
+    return {
+        "prefijo": pref or None,
+        "numero": num or None
+    }
+
+
 def _construir_config_rapida() -> types.GenerateContentConfig:
     try:
         return types.GenerateContentConfig(
@@ -442,7 +570,7 @@ def llamar_gemini_una_parte(part_bytes: bytes, part_mime: str, es_pagina_adicion
         Si el destinatario corresponde a una persona física (por ejemplo, cuando figura con DNI o es claramente el nombre y apellido de una persona y NO una empresa, sociedad o comercio), devolvelo en formato **Apellido(s) primero y Nombre(s) después**, sin coma (ej. si figura "Jose Nicolas Gimenez", devolvé "Gimenez Jose Nicolas"). Si es una empresa, razón social o comercio (S.A., S.R.L., SAS, Ltda., Coop., Suc., Hnos, etc.) o ya viene como apellido y nombre, respetá su denominación tal como figura (sin comas).
         Extraé también el CUIT/DNI del destinatario en `'dest.cuit'` sin guiones (por ejemplo, si en el bloque del cliente figura `C.U.I.T.: 30-71757311-7`, devolvé `"30717573117"`).
         Extraé el domicilio completo del destinatario en `'dest.dom'` sin recortar tramos finales.
-      * Teléfono ('tel'): Extrae un único número telefónico priorizando celular ('prefijo' sin el 0 inicial, 'numero' sin el prefijo móvil 15). Si no existe, null.
+      * Teléfono ('tel'): Extrae un único número telefónico priorizando celular ('prefijo' sin el 0 inicial, 'numero' sin el prefijo móvil 15). Aplicá los indicativos interurbanos oficiales de Argentina (2, 3 o 4 dígitos según corresponda), respetando estrictamente prefijos como `364` (`"prefijo": "364"` y el resto en `"numero"`) y demás códigos de área del país. Si no existe, null.
     - Código de Localidad ('cod_loc') para el Destinatario: Búscala en el Listado Oficial y asigna el código numérico correspondiente (ej: "00001"). Si no se encuentra, coloca null.
     - CUIT / DNI: El campo 'cuit' debe extraerse SIN guiones ni separadores (11 dígitos para empresas, 8 para DNI). Si no hay CUIT o DNI explícito, coloca null.
 
@@ -674,6 +802,7 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
         if base_rem.get("cuit"):
             cuit_rem_limpio = re.sub(r"\D", "", str(base_rem.get("cuit")))
             base_rem["cuit"] = cuit_rem_limpio or None
+        base_rem["tel"] = _normalizar_telefono(base_rem.get("tel"))
 
     if isinstance(base_dest, dict):
         if base_dest.get("rs"):
@@ -682,6 +811,7 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
             cuit_dest_limpio = re.sub(r"\D", "", str(base_dest.get("cuit")))
             if cuit_dest_limpio:
                 base_dest["cuit"] = cuit_dest_limpio
+        base_dest["tel"] = _normalizar_telefono(base_dest.get("tel"))
 
     es_lab_mar = _es_remitente_laboratorios_mar(base_rem)
     if es_lab_mar:
@@ -729,182 +859,4 @@ def consolidar_resultados_paginas(resultados_por_pagina: list[dict]) -> dict:
         seleccionados = remitos_todos if remitos_todos else (facturas_validas or guias_validas)
 
     vistos = {}
-    for item in seleccionados:
-        nro_actual = item["nro"]
-        valor_actual = item["valor"]
-        clave_dedup = _clave_dedup_comprobante(nro_actual)
-        if clave_dedup not in vistos:
-            vistos[clave_dedup] = {"nro": nro_actual, "valor": valor_actual}
-        else:
-            prev_nro = vistos[clave_dedup]["nro"]
-            if prev_nro.startswith("0000") and not nro_actual.startswith("0000"):
-                vistos[clave_dedup]["nro"] = nro_actual
-            if vistos[clave_dedup]["valor"] is None and valor_actual is not None:
-                vistos[clave_dedup]["valor"] = valor_actual
-
-    entradas_unicas = list(vistos.values())
-    numeros_unicos = [e["nro"] for e in entradas_unicas]
-    nro_principal = numeros_unicos[0] if numeros_unicos else None
-    otros_nro = numeros_unicos[1:] if len(numeros_unicos) > 1 else []
-
-    valores_numericos = [e["valor"] for e in entradas_unicas if e["valor"] is not None]
-
-    # Caso 1: si el remito del cliente no trae valor declarado, usar el de Expreso Taragüi
-    if not valores_numericos and valores_respaldo_taragui and nro_principal is not None:
-        respaldo_elegido = round(sum(valores_respaldo_taragui), 2)
-        entradas_unicas[0]["valor"] = respaldo_elegido
-        valores_numericos = [respaldo_elegido]
-
-    detalle_comprobantes = [
-        {"nro": e["nro"], "valor": e["valor"]}
-        for e in entradas_unicas
-    ]
-
-    total_val_decl = round(sum(valores_numericos), 2) if valores_numericos else None
-
-    flete_final = base_flete or {
-        "cond_pago": "DESTINO",
-        "cr": False,
-        "monto_cr": None
-    }
-
-    if isinstance(base_rem, dict):
-        if es_cliente_flete_origen(base_rem.get("cuit")):
-            flete_final["cond_pago"] = "ORIGEN"
-        else:
-            memoria_cuit = obtener_memoria_por_cuit(base_rem.get("cuit"))
-            if memoria_cuit and memoria_cuit.get("cond_pago") in {"ORIGEN", "DESTINO"}:
-                flete_final["cond_pago"] = memoria_cuit["cond_pago"]
-
-    if es_lab_mar:
-        flete_final["cond_pago"] = "ORIGEN"
-
-    print(f"[CONSOLIDAR] Final -> nro={nro_principal}, otros={otros_nro}, val_decl={total_val_decl}", flush=True)
-
-    return {
-        "rem": base_rem or {
-            "rs": None,
-            "cuit": None,
-            "dom": None,
-            "cod_loc": None,
-            "tel": {"prefijo": None, "numero": None},
-            "email": None
-        },
-        "dest": base_dest or {
-            "rs": None,
-            "cuit": None,
-            "dom": None,
-            "cod_loc": None,
-            "tel": {"prefijo": None, "numero": None},
-            "email": None
-        },
-        "comprob": {
-            "nro": nro_principal,
-            "otros_nro": otros_nro,
-            "val_decl": total_val_decl,
-            "comprobantes": detalle_comprobantes
-        },
-        "flete": flete_final
-    }
-
-
-def procesar_con_gemini(file_bytes: bytes, mime_type: str, background_tasks: BackgroundTasks | None = None) -> dict:
-    t_inicio = time.perf_counter()
-    print(f"[PROCESAR] MIME recibido: {mime_type}, HAS_FITZ={HAS_FITZ}", flush=True)
-    resultados_por_idx = {}
-
-    if mime_type == "application/pdf" and HAS_FITZ:
-        try:
-            doc_tmp = fitz.open(stream=file_bytes, filetype="pdf")
-            total_hojas = len(doc_tmp)
-            doc_tmp.close()
-            del doc_tmp
-
-            tamano_lote = 4
-            with ThreadPoolExecutor(max_workers=tamano_lote) as executor:
-                for inicio in range(0, total_hojas, tamano_lote):
-                    fin = min(inicio + tamano_lote, total_hojas)
-                    lote = renderizar_rango_pdf(file_bytes, inicio, fin)
-                    print(f"[PROCESAR] Tanda hojas {inicio + 1}-{fin}/{total_hojas}...", flush=True)
-
-                    futuros = {
-                        executor.submit(
-                            llamar_gemini_una_parte,
-                            hoja_bytes,
-                            hoja_mime,
-                            (idx > 0)
-                        ): idx
-                        for idx, hoja_bytes, hoja_mime in lote
-                    }
-
-                    for futuro in as_completed(futuros):
-                        idx_resuelto = futuros[futuro]
-                        resultados_por_idx[idx_resuelto] = futuro.result()
-
-                    del lote, futuros
-
-            resultados_hojas = [resultados_por_idx[i] for i in sorted(resultados_por_idx.keys())]
-        except Exception as exc:
-            print(f"[PROCESAR] Fallback PDF directo tras error en tandas: {exc}", flush=True)
-            resultados_hojas = [llamar_gemini_una_parte(file_bytes, mime_type, es_pagina_adicional=False)]
-    else:
-        print("[PROCESAR] Procesando hoja 1/1...", flush=True)
-        resultados_hojas = [
-            llamar_gemini_una_parte(file_bytes, mime_type, es_pagina_adicional=False)
-        ]
-
-    del file_bytes, resultados_por_idx
-    gc.collect()
-
-    resultado_final = consolidar_resultados_paginas(resultados_hojas)
-    if background_tasks is not None:
-        background_tasks.add_task(enviar_a_google_sheets, resultado_final)
-    else:
-        enviar_a_google_sheets(resultado_final)
-
-    print(f"[PROCESAR] Tiempo total de procesamiento: {time.perf_counter() - t_inicio:.2f}s", flush=True)
-    return resultado_final
-
-
-@app.get("/")
-def home():
-    return {"status": "online", "service": "API Remitos y Facturas Raosa"}
-
-
-@app.get("/estadisticas/diarias")
-def estadisticas_diarias():
-    hoy = datetime.now().strftime("%Y-%m-%d")
-    return {
-        "fecha_actual": hoy,
-        "llamados_hoy": registro_llamados[hoy],
-        "historico_por_dia": dict(registro_llamados)
-    }
-
-
-@app.post("/refrescar-memoria")
-@app.get("/refrescar-memoria")
-def endpoint_refrescar_memoria():
-    total = refrescar_memoria_historica()
-    return {
-        "status": "ok",
-        "registros_validados_en_cache": total
-    }
-
-
-@app.get("/procesar-remito")
-@app.get("/procesar-remito/")
-def procesar_remito_get(
-    background_tasks: BackgroundTasks,
-    archivo_url: str = Query(..., description="URL de Drive del comprobante")
-):
-    registrar_llamado()
-    file_bytes, mime_type = descargar_archivo_drive(archivo_url)
-    return procesar_con_gemini(file_bytes, mime_type, background_tasks)
-
-
-@app.post("/procesar-remito")
-@app.post("/procesar-remito/")
-def procesar_remito_post(payload: RemitoRequest, background_tasks: BackgroundTasks):
-    registrar_llamado()
-    file_bytes, mime_type = descargar_archivo_drive(payload.archivo_url)
-    return procesar_con_gemini(file_bytes, mime_type, background_tasks)
+    for item
